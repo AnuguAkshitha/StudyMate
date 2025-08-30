@@ -1,0 +1,247 @@
+"""
+StudyMate Backend — Single-file FastAPI app
+Features:
+- /upload : upload PDF(s), extract text, chunk, create embeddings, build FAISS index, return doc_id
+- /query  : provide doc_id + question -> retrieve top-k chunks and call OpenAI Chat to answer
+- /save   : persist index data to disk (chunks + embeddings)
+- /load   : load previously saved doc by doc_id
+
+Requirements:
+pip install fastapi uvicorn pymupdf openai faiss-cpu python-dotenv pydantic aiofiles
+
+Run:
+export OPENAI_API_KEY='sk-...'
+uvicorn studymate_backend:app --host 0.0.0.0 --port 8000 --reload
+
+Notes:
+- This is a simple prototype backend. For production: secure auth, rate-limiting, use a managed vector DB (Pinecone/Milvus/Weaviate), and do file scanning/virus checks.
+"""
+
+import os
+import io
+import uuid
+import pickle
+from typing import List, Tuple, Dict, Optional
+
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+import fitz  # PyMuPDF
+import numpy as np
+import openai
+import faiss
+from dotenv import load_dotenv
+
+load_dotenv()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise RuntimeError("OPENAI_API_KEY not set in environment")
+openai.api_key = OPENAI_API_KEY
+
+EMBEDDING_MODEL = "text-embedding-3-small"
+CHAT_MODEL = "gpt-4o-mini"
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 200
+TOP_K = 4
+
+# In-memory store: maps doc_id -> {'chunks': [...], 'embeddings': np.array, 'index': faiss.IndexFlatL2}
+DOC_STORE: Dict[str, Dict] = {}
+DATA_DIR = "data"
+os.makedirs(DATA_DIR, exist_ok=True)
+
+app = FastAPI(title="StudyMate Backend")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class UploadResponse(BaseModel):
+    doc_id: str
+    num_chunks: int
+
+
+class QueryRequest(BaseModel):
+    doc_id: str
+    question: str
+    top_k: Optional[int] = TOP_K
+
+
+class QueryResponse(BaseModel):
+    answer: str
+    used_chunks: List[int]
+
+
+# ---- Utilities ----
+
+def extract_text_from_pdf_bytes(file_bytes: bytes) -> str:
+    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    texts = []
+    for page in doc:
+        texts.append(page.get_text())
+    return "\n\n".join(texts)
+
+
+def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> List[str]:
+    chunks = []
+    start = 0
+    length = len(text)
+    while start < length:
+        end = min(start + chunk_size, length)
+        chunk = text[start:end]
+        chunks.append(chunk)
+        start = end - overlap
+        if start < 0:
+            start = 0
+        if start >= length:
+            break
+    return chunks
+
+
+def get_embeddings(texts: List[str]) -> List[List[float]]:
+    if not texts:
+        return []
+    resp = openai.Embedding.create(model=EMBEDDING_MODEL, input=texts)
+    embeddings = [item["embedding"] for item in resp["data"]]
+    return embeddings
+
+
+def build_faiss_index(embeddings: List[List[float]]) -> Tuple[faiss.IndexFlatL2, np.ndarray]:
+    if len(embeddings) == 0:
+        return None, np.zeros((0,))
+    arr = np.array(embeddings).astype('float32')
+    dim = arr.shape[1]
+    index = faiss.IndexFlatL2(dim)
+    index.add(arr)
+    return index, arr
+
+
+def make_prompt(question: str, retrieved_idxs: List[int], chunks: List[str]) -> str:
+    context = "\n\n".join([f"[Chunk {i}]\n{chunks[i]}" for i in retrieved_idxs])
+    prompt = (
+        "You are StudyMate, an assistant that answers questions using only the provided PDF context."
+        " If the information is not present, respond: 'I don't know based on the provided PDF.'\n\n"
+        f"Context:\n{context}\n\nQuestion: {question}\n\nAnswer concisely and cite chunk numbers used."
+    )
+    return prompt
+
+
+def answer_with_chat(prompt: str) -> str:
+    messages = [
+        {"role": "system", "content": "You are StudyMate, an assistant that uses the given context to answer questions."},
+        {"role": "user", "content": prompt}
+    ]
+    resp = openai.ChatCompletion.create(
+        model=CHAT_MODEL,
+        messages=messages,
+        max_tokens=512,
+        temperature=0.1,
+    )
+    return resp['choices'][0]['message']['content'].strip()
+
+
+# ---- API Endpoints ----
+
+@app.post("/upload", response_model=UploadResponse)
+async def upload_pdf(files: List[UploadFile] = File(...)):
+    combined_texts = []
+    for f in files:
+        if f.content_type != 'application/pdf':
+            raise HTTPException(status_code=400, detail="Only PDF files are allowed")
+        body = await f.read()
+        txt = extract_text_from_pdf_bytes(body)
+        combined_texts.append(txt)
+
+    combined = "\n\n---\n\n".join(combined_texts)
+    chunks = chunk_text(combined)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No text extracted from PDFs")
+
+    # create embeddings (may take time depending on size)
+    embeddings = []
+    batch = 16
+    for i in range(0, len(chunks), batch):
+        batch_texts = chunks[i:i+batch]
+        embs = get_embeddings(batch_texts)
+        embeddings.extend(embs)
+
+    index, arr = build_faiss_index(embeddings)
+    doc_id = str(uuid.uuid4())
+    DOC_STORE[doc_id] = {
+        'chunks': chunks,
+        'embeddings': arr,
+        'index': index
+    }
+
+    return UploadResponse(doc_id=doc_id, num_chunks=len(chunks))
+
+
+@app.post("/query", response_model=QueryResponse)
+def query(request: QueryRequest):
+    doc = DOC_STORE.get(request.doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="doc_id not found; upload or load it first")
+    index = doc['index']
+    chunks = doc['chunks']
+    if index is None:
+        raise HTTPException(status_code=500, detail="Index not built for this doc")
+
+    q_emb = get_embeddings([request.question])[0]
+    qv = np.array(q_emb, dtype='float32').reshape(1, -1)
+    D, I = index.search(qv, request.top_k)
+    retrieved_idxs = [int(x) for x in I[0] if x != -1]
+
+    prompt = make_prompt(request.question, retrieved_idxs, chunks)
+    answer = answer_with_chat(prompt)
+
+    return QueryResponse(answer=answer, used_chunks=retrieved_idxs)
+
+
+@app.post("/save/{doc_id}")
+def save_doc(doc_id: str):
+    doc = DOC_STORE.get(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="doc_id not found")
+    out = {
+        'chunks': doc['chunks'],
+        'embeddings': doc['embeddings']
+    }
+    path = os.path.join(DATA_DIR, f"{doc_id}.pkl")
+    with open(path, 'wb') as f:
+        pickle.dump(out, f)
+
+
+    return {"saved_to": path}
+
+
+@app.post("/load/{doc_id}")
+def load_doc(doc_id: str):
+    path = os.path.join(DATA_DIR, f"{doc_id}.pkl")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Saved doc not found on disk")
+    with open(path, 'rb') as f:
+        payload = pickle.load(f)
+    chunks = payload['chunks']
+    embeddings = payload['embeddings']
+    index, arr = build_faiss_index(embeddings.tolist() if isinstance(embeddings, np.ndarray) else embeddings)
+    DOC_STORE[doc_id] = {
+        'chunks': chunks,
+        'embeddings': arr,
+        'index': index
+    }
+    return {"loaded": doc_id, "num_chunks": len(chunks)}
+
+
+@app.get("/status")
+def status():
+    return {"loaded_docs": list(DOC_STORE.keys())}
+
+
+# If run directly (uvicorn studymate_backend:app --reload)
+if __name__ == '__main__':
+    import uvicorn
+    uvicorn.run(app, host='0.0.0.0', port=8000)
